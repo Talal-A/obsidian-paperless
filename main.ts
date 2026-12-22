@@ -1,10 +1,17 @@
 import { App, Editor, EditorRange, Modal, normalizePath, Notice, Plugin, PluginSettingTab, requestUrl, RequestUrlResponse, Setting, SettingDefinitionItem, TFolder, TFile } from 'obsidian';
+import { AutoImporter, AutoImportSettings, importSummary } from './src/importer';
+import { findDocumentReferences, parseFolderList, ShareLinkRequiredError } from './src/refs';
 
 interface PluginSettings {
 	paperlessUrl: string;
 	paperlessAuthToken: string;
 	documentStoragePath: string;
 	embedDocuments: boolean;
+	autoImport: boolean;
+	autoImportFolders: string;
+	importOnStartup: boolean;
+	autoCreateShareLinks: boolean;
+	periodicImport: boolean;
 }
 
 interface PaperlessInsertionData {
@@ -27,11 +34,18 @@ const DEFAULT_SETTINGS: PluginSettings = {
 	paperlessUrl: '',
 	paperlessAuthToken: '',
 	documentStoragePath: '',
-	embedDocuments: true
+	embedDocuments: true,
+	autoImport: false,
+	autoImportFolders: '',
+	importOnStartup: false,
+	autoCreateShareLinks: false,
+	periodicImport: false
 }
 
 export default class ObsidianPaperless extends Plugin {
 	settings: PluginSettings;
+	private importer: AutoImporter;
+	private unloaded = false;
 
 	onload(): void {
 		void this.initialize().catch((error: unknown) => {
@@ -101,14 +115,97 @@ export default class ObsidianPaperless extends Plugin {
 			id: 'import-missing-paperless',
 			name: 'Import missing documents',
 			editorCallback: async (editor: Editor) => {
-				await importMissingDocuments(this.app, editor, this.settings);
+				await this.importFromNote(editor.getValue());
 			}
+		});
+
+		this.addCommand({
+			id: 'import-missing-paperless-vault',
+			name: 'Import missing documents across vault',
+			callback: () => {
+				void this.importFromVault().catch((error: unknown) => {
+					console.error('Paperless vault import failed:', error);
+					new Notice('Paperless vault import failed: ' + errorMessage(error));
+				});
+			}
+		});
+
+		this.importer = new AutoImporter({
+			app: this.app,
+			settings: () => this.autoImportSettings(),
+			probe: () => probePaperless(this.settings),
+			importDocument: (documentId, createShareLinks) => this.importDocument(documentId, createShareLinks),
+		});
+
+		// Obsidian reports every existing file as created while the vault loads, so
+		// listen only once the layout is ready.
+		this.app.workspace.onLayoutReady(() => {
+			if (this.unloaded) return;
+			this.registerEvent(this.app.vault.on('create', (file) => this.importer.noteChanged(file)));
+			this.registerEvent(this.app.vault.on('modify', (file) => this.importer.noteChanged(file)));
+			this.importer.scanOnStartup();
+			this.importer.setPeriodicScan(this.settings.periodicImport);
 		});
 
 		this.addSettingTab(new SettingTab(this.app, this));
 	}
 
-	onunload() {}
+	onunload() {
+		this.unloaded = true;
+		this.importer?.unload();
+	}
+
+	private autoImportSettings(): AutoImportSettings {
+		return {
+			autoImport: this.settings.autoImport,
+			autoImportFolders: parseFolderList(this.settings.autoImportFolders),
+			importOnStartup: this.settings.importOnStartup,
+			autoCreateShareLinks: this.settings.autoCreateShareLinks,
+		};
+	}
+
+	private async importDocument(documentId: string, createShareLinks: boolean): Promise<void> {
+		await ensureDocumentFile(this.app, this.settings, documentId, undefined, undefined, createShareLinks);
+	}
+
+	private async importFromNote(text: string): Promise<void> {
+		const documentIds = findDocumentReferences(text);
+		if (documentIds.size === 0) {
+			new Notice('No paperless document links found in this note.');
+			return;
+		}
+		try {
+			new Notice(importSummary(await this.importer.importNow(documentIds)));
+		} catch (error) {
+			console.error('Paperless import failed:', error);
+			new Notice('Paperless import failed: ' + errorMessage(error));
+		}
+	}
+
+	private async importFromVault(): Promise<void> {
+		const documentIds = await this.importer.referencedIds(this.app.vault.getMarkdownFiles());
+		if (documentIds.size === 0) {
+			new Notice('No paperless document links found in this vault.');
+			return;
+		}
+		const missing = this.importer.missingDocuments(documentIds);
+		if (missing.length === 0) {
+			new Notice(`All ${documentIds.size} referenced document(s) already have a placeholder.`);
+			return;
+		}
+		if (!await new ConfirmImportModal(this.app, missing.length).confirm()) {
+			return;
+		}
+		new Notice(`Importing ${missing.length} document(s)...`);
+		new Notice(importSummary(await this.importer.importNow(documentIds)));
+	}
+
+	/** Turns the hourly scan on or off, and applies it straight away. */
+	async setPeriodicImport(enabled: boolean): Promise<void> {
+		this.settings.periodicImport = enabled;
+		await this.saveSettings();
+		this.importer?.setPeriodicScan(enabled);
+	}
 
 	async loadSettings(): Promise<void> {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
@@ -517,9 +614,9 @@ async function createShareLink(settings: PluginSettings, documentId: string, fil
 	return null;
 }
 
-async function getShareLink(settings: PluginSettings, documentId: string, fileVersion: FileVersion = DEFAULT_SHARE_FILE_VERSION) {
+async function getShareLink(settings: PluginSettings, documentId: string, fileVersion: FileVersion = DEFAULT_SHARE_FILE_VERSION, createIfMissing = true) {
 	let link = await getExistingShareLink(settings, documentId, fileVersion);
-	if (!link) {
+	if (!link && createIfMissing) {
 		await createShareLink(settings, documentId, fileVersion);
 		link = await getExistingShareLink(settings, documentId, fileVersion);
 		if (link == null) {
@@ -538,13 +635,13 @@ async function getShareLink(settings: PluginSettings, documentId: string, fileVe
 /// Resolve a share link that Obsidian can actually display: prefer the archived
 /// pdf version and fall back to the original file only when the archive cannot
 /// be used.
-async function resolveShareLink(settings: PluginSettings, documentId: string) {
+async function resolveShareLink(settings: PluginSettings, documentId: string, createIfMissing = true) {
 	const choice = await resolveFileVersion(settings, documentId);
 	const fallback: FileVersion = choice.version === 'archive' ? 'original' : 'archive';
 
-	let link = await getShareLink(settings, documentId, choice.version);
+	let link = await getShareLink(settings, documentId, choice.version, createIfMissing);
 	if (!link) {
-		link = await getShareLink(settings, documentId, fallback);
+		link = await getShareLink(settings, documentId, fallback, createIfMissing);
 	}
 
 	if (!link) {
@@ -590,12 +687,16 @@ function createDocumentFilename(documentId: string, extension: string, customNam
 	return name.replace(/\.(pdf|share\.md)$/i, '') + extension;
 }
 
-async function ensureDocumentFile(app: App, settings: PluginSettings, documentId: string, folder?: string, customName?: string): Promise<string> {
+async function ensureDocumentFile(app: App, settings: PluginSettings, documentId: string, folder?: string, customName?: string, createShareLinks = true): Promise<string> {
 	const folderPath = normalizePath(folder ?? settings.documentStoragePath).replace(/^\/+/, '');
 	if (folderPath && !(app.vault.getAbstractFileByPath(folderPath) instanceof TFolder)) {
 		await app.vault.createFolder(folderPath);
 	}
-	const link = await resolveShareLink(settings, documentId);
+	const link = await resolveShareLink(settings, documentId, createShareLinks);
+	// Automatic import only creates .pdf placeholders, so the link must be one it can use.
+	if (!createShareLinks && !link?.usePdfName) {
+		throw new ShareLinkRequiredError('No usable existing share link found');
+	}
 	if (!link) throw new Error('No usable share link found');
 	const filename = createDocumentFilename(documentId, link.usePdfName ? '.pdf' : '.share.md', customName);
 	const documentPath = folderPath ? folderPath + '/' + filename : filename;
@@ -629,27 +730,13 @@ async function createDocument(
 	}
 }
 
-async function importMissingDocuments(app: App, editor: Editor, settings: PluginSettings) {
-	const documentIds = new Set<string>();
-	for (const match of editor.getValue().matchAll(/!?\[\[paperless-(\d+)\.pdf\]\]/g)) {
-		documentIds.add(match[1]);
+/// Fails if paperless cannot be reached or rejects the token. Run before a batch, so an
+/// unreachable server costs one request rather than one per document.
+async function probePaperless(settings: PluginSettings): Promise<void> {
+	const result = await requestUrl({url: settings.paperlessUrl + '/api/documents/?format=json&page_size=1', headers: authHeaders(settings)});
+	if (result.status != 200) {
+		throw new Error('paperless returned status ' + result.status);
 	}
-	if (documentIds.size === 0) {
-		new Notice('No paperless document links found in this note.');
-		return;
-	}
-	let importedCount = 0;
-	let failedCount = 0;
-	for (const documentId of documentIds) {
-		try {
-			await ensureDocumentFile(app, settings, documentId);
-			importedCount++;
-		} catch (error) {
-			failedCount++;
-			console.error('Failed to import Paperless document ' + documentId + ':', error);
-		}
-	}
-	new Notice(`Imported ${importedCount} of ${documentIds.size} document(s).${failedCount ? ` Failed: ${failedCount}.` : ''}`);
 }
 
 async function insertDocumentLink(editor: Editor, settings: PluginSettings, documentId: string) {
@@ -686,6 +773,43 @@ async function searchPaperlessDocuments(settings: PluginSettings, searchQuery: s
 	} catch (error) {
 		console.error('Error searching Paperless:', error);
 		throw error;
+	}
+}
+
+class ConfirmImportModal extends Modal {
+	private documentCount: number;
+	private resolveConfirm: ((confirmed: boolean) => void) | null = null;
+
+	constructor(app: App, documentCount: number) {
+		super(app);
+		this.documentCount = documentCount;
+	}
+
+	confirm(): Promise<boolean> {
+		return new Promise((resolve) => {
+			this.resolveConfirm = resolve;
+			this.open();
+		});
+	}
+
+	onOpen() {
+		this.titleEl.setText('Import missing documents');
+		this.contentEl.createEl('p', {
+			text: `Found ${this.documentCount} missing document(s). Importing creates a share link for each one that does not have one yet. Anyone who has a share link and can reach your paperless server can open the document without signing in.`
+		});
+		new Setting(this.contentEl)
+			.addButton(button => button.setButtonText('Cancel').onClick(() => this.close()))
+			.addButton(button => button.setButtonText('Import').setCta().onClick(() => {
+				this.resolveConfirm?.(true);
+				this.resolveConfirm = null;
+				this.close();
+			}));
+	}
+
+	onClose() {
+		this.contentEl.empty();
+		this.resolveConfirm?.(false);
+		this.resolveConfirm = null;
 	}
 }
 
@@ -1157,6 +1281,12 @@ class DocumentSelectorModal extends Modal {
 	}
 }
 
+const AUTO_IMPORT_DESC = 'When a note is created or changed and references a Paperless PDF, such as ![[paperless-364.pdf]], create the missing PDF++ placeholder file. Existing notes are only checked when they change or at startup, so use "Import missing documents across vault" for the rest.';
+const FOLDERS_DESC = 'One folder per line, such as Paperless. Only notes in these folders and their subfolders are imported automatically, including at startup. Leave empty for the whole vault. The vault-wide command and the hourly scan ignore this list.';
+const STARTUP_DESC = 'Check the notes in the automatic import folders when Obsidian starts. This picks up references made while Obsidian was closed or the plugin was off.';
+const SHARE_LINKS_DESC = 'Off by default. A share link lets anyone who has it open the document without signing in, from anywhere your Paperless server can be reached. With this off, automatic import and the hourly scan only use share links that already exist. The manual commands always create missing links.';
+const PERIODIC_DESC = 'Every hour, check the whole vault for references without a placeholder and create the missing ones. Runs are skipped while a previous run is still going. Share links are only created if "Automatically create share links" is on.';
+
 class SettingTab extends PluginSettingTab {
 	plugin: ObsidianPaperless;
 
@@ -1172,6 +1302,11 @@ class SettingTab extends PluginSettingTab {
 		this.renderAuthToken(new Setting(containerEl));
 		this.renderDocumentStoragePath(new Setting(containerEl));
 		this.renderEmbedDocuments(new Setting(containerEl));
+		this.renderAutoImport(new Setting(containerEl));
+		this.renderAutoImportFolders(new Setting(containerEl));
+		this.renderImportOnStartup(new Setting(containerEl));
+		this.renderAutoCreateShareLinks(new Setting(containerEl));
+		this.renderPeriodicImport(new Setting(containerEl));
 		this.renderTestConnection(new Setting(containerEl));
 	}
 
@@ -1196,6 +1331,31 @@ class SettingTab extends PluginSettingTab {
 				name: 'Embed documents',
 				desc: 'When enabled, new documents are inserted as embedded PDFs (![[...]]). Otherwise as links ([[...]]).',
 				render: (setting: Setting) => this.renderEmbedDocuments(setting)
+			},
+			{
+				name: 'Automatically import missing documents',
+				desc: AUTO_IMPORT_DESC,
+				render: (setting: Setting) => this.renderAutoImport(setting)
+			},
+			{
+				name: 'Automatic import folders',
+				desc: FOLDERS_DESC,
+				render: (setting: Setting) => this.renderAutoImportFolders(setting)
+			},
+			{
+				name: 'Import missing documents on startup',
+				desc: STARTUP_DESC,
+				render: (setting: Setting) => this.renderImportOnStartup(setting)
+			},
+			{
+				name: 'Automatically create share links',
+				desc: SHARE_LINKS_DESC,
+				render: (setting: Setting) => this.renderAutoCreateShareLinks(setting)
+			},
+			{
+				name: 'Scan vault for missing documents hourly',
+				desc: PERIODIC_DESC,
+				render: (setting: Setting) => this.renderPeriodicImport(setting)
 			},
 			{
 				name: 'Test connection',
@@ -1248,6 +1408,61 @@ class SettingTab extends PluginSettingTab {
 				.onChange(async (value) => {
 					this.plugin.settings.embedDocuments = value;
 					await this.plugin.saveSettings();
+				}));
+	}
+
+	private renderAutoImport(setting: Setting): void {
+		setting.setName('Automatically import missing documents')
+			.setDesc(AUTO_IMPORT_DESC)
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.autoImport)
+				.onChange(async (value) => {
+					this.plugin.settings.autoImport = value;
+					await this.plugin.saveSettings();
+				}));
+	}
+
+	private renderAutoImportFolders(setting: Setting): void {
+		setting.setName('Automatic import folders')
+			.setDesc(FOLDERS_DESC)
+			.addTextArea(text => text
+				.setPlaceholder('Paperless')
+				.setValue(this.plugin.settings.autoImportFolders)
+				.onChange(async (value) => {
+					this.plugin.settings.autoImportFolders = value;
+					await this.plugin.saveSettings();
+				}));
+	}
+
+	private renderImportOnStartup(setting: Setting): void {
+		setting.setName('Import missing documents on startup')
+			.setDesc(STARTUP_DESC)
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.importOnStartup)
+				.onChange(async (value) => {
+					this.plugin.settings.importOnStartup = value;
+					await this.plugin.saveSettings();
+				}));
+	}
+
+	private renderAutoCreateShareLinks(setting: Setting): void {
+		setting.setName('Automatically create share links')
+			.setDesc(SHARE_LINKS_DESC)
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.autoCreateShareLinks)
+				.onChange(async (value) => {
+					this.plugin.settings.autoCreateShareLinks = value;
+					await this.plugin.saveSettings();
+				}));
+	}
+
+	private renderPeriodicImport(setting: Setting): void {
+		setting.setName('Scan vault for missing documents hourly')
+			.setDesc(PERIODIC_DESC)
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.periodicImport)
+				.onChange(async (value) => {
+					await this.plugin.setPeriodicImport(value);
 				}));
 	}
 
