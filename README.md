@@ -61,5 +61,15 @@ This command replaces a url in a note with a document reference. It recognizes b
 #### Import missing documents
 This command searches the current Markdown document for `[[paperless-ID.pdf]]` and `![[paperless-ID.pdf]]` references and creates any missing PDF++ dummy files. It does not download PDF binary data into the vault.
 
+#### Import missing documents across vault
+Like **Import missing documents**, but for every note in the vault. It shows how many documents are missing and asks for confirmation first, because importing creates a Paperless share link for each document that does not have one.
+
+### Automatic import
+The plugin can create the PDF++ dummy files for new notes by itself. This works well with plugins that generate notes, such as [Paperless Sync](https://github.com/ItsAnhReal/obsidian-paperless-sync) with `![[paperless-{{id}}.pdf]]` in its note template. Existing notes are not scanned; use **Import missing documents across vault** for those.
+
+- **Automatically import missing documents**: turns the automatic import on. Off by default.
+- **Automatic import folder**: limits it to new notes in one folder and its subfolders. Leave empty for the whole vault.
+- **Automatically create share links**: off by default. While it is off, only documents that already have a share link are imported automatically. Anyone who has a share link and can reach your Paperless server can open the document without signing in.
+
 ## Manual testing
 Test documents with multiple pages and documents with tags. Also test documents whose Paperless share links are missing.
